@@ -1,0 +1,29 @@
+version: "3.8"
+
+services:
+  stt_ar:
+    image: mcr.microsoft.com/azure-cognitive-services/speechservices/speech-to-text:5.1.0-amd64-ar-ae
+    environment:
+      - Eula=accept
+      - Billing=${SPEECH_BILLING}
+      - ApiKey=${SPEECH_KEY}
+    ports:
+      - "5000:5000"
+
+  stt_en:
+    image: mcr.microsoft.com/azure-cognitive-services/speechservices/speech-to-text:5.1.0-amd64-en-us
+    environment:
+      - Eula=accept
+      - Billing=${SPEECH_BILLING}
+      - ApiKey=${SPEECH_KEY}
+    ports:
+      - "5001:5000"
+
+  lid:
+    image: mcr.microsoft.com/azure-cognitive-services/speechservices/language-detection:1.18.0-amd64-preview
+    environment:
+      - Eula=accept
+      - Billing=${LID_BILLING}
+      - ApiKey=${LID_KEY}
+    ports:
+      - "5002:5003"
