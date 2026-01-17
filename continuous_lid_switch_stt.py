@@ -102,7 +102,7 @@ DEFAULT_LANGUAGE = LANG_ENGLISH  # Initial language before first LID detection
 # Timing Configuration (all values in milliseconds unless noted)
 # -----------------------------------------------------------------------------
 DEFAULT_SAMPLE_RATE = 16000  # Audio sample rate in Hz (16kHz is standard for speech)
-DEFAULT_FRAME_MS = 10        # Microphone frame size (10ms = 160 samples at 16kHz)
+DEFAULT_FRAME_MS = 20        # Microphone frame size (20ms = 320 samples at 16kHz)
 DEFAULT_DELAY_MS = 700       # Delay before sending audio to STT (gives LID time to detect)
 DEFAULT_OVERLAP_MS = 300     # Audio overlap injected when switching languages
 DEFAULT_MIN_LID_MS = 300     # Minimum LID segment duration to be considered valid
