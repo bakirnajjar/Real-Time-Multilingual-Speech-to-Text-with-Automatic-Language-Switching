@@ -1,29 +1,133 @@
+# =============================================================================
+# Docker Compose Configuration for Multilingual Speech-to-Text
+# =============================================================================
+#
+# This file orchestrates three Azure Cognitive Services containers:
+#   1. Arabic Speech-to-Text (ar-AE) on port 5000
+#   2. English Speech-to-Text (en-US) on port 5001  
+#   3. Language Identification (LID) on port 5002
+#
+# Prerequisites:
+#   - Docker with at least 18GB RAM allocated
+#   - Azure Cognitive Services subscription
+#   - .env file with credentials (see .env.example)
+#
+# Usage:
+#   docker-compose up -d      # Start all containers
+#   docker-compose logs -f    # View logs
+#   docker-compose down       # Stop all containers
+#
+# =============================================================================
+
 version: "3.8"
 
 services:
+  # ---------------------------------------------------------------------------
+  # Arabic Speech-to-Text Container
+  # ---------------------------------------------------------------------------
+  # Locale: ar-AE (Arabic - United Arab Emirates)
+  # Internal port: 5000 -> Exposed on host: 5000
+  # Memory: 8GB minimum, 4 CPUs recommended
+  # ---------------------------------------------------------------------------
   stt_ar:
     image: mcr.microsoft.com/azure-cognitive-services/speechservices/speech-to-text:5.1.0-amd64-ar-ae
+    container_name: stt-arabic
     environment:
       - Eula=accept
       - Billing=${SPEECH_BILLING}
       - ApiKey=${SPEECH_KEY}
     ports:
       - "5000:5000"
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+          cpus: "4"
+        reservations:
+          memory: 4G
+          cpus: "2"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
+  # ---------------------------------------------------------------------------
+  # English Speech-to-Text Container
+  # ---------------------------------------------------------------------------
+  # Locale: en-US (English - United States)
+  # Internal port: 5000 -> Exposed on host: 5001
+  # Memory: 8GB minimum, 4 CPUs recommended
+  # ---------------------------------------------------------------------------
   stt_en:
     image: mcr.microsoft.com/azure-cognitive-services/speechservices/speech-to-text:5.1.0-amd64-en-us
+    container_name: stt-english
     environment:
       - Eula=accept
       - Billing=${SPEECH_BILLING}
       - ApiKey=${SPEECH_KEY}
     ports:
       - "5001:5000"
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+          cpus: "4"
+        reservations:
+          memory: 4G
+          cpus: "2"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
 
+  # ---------------------------------------------------------------------------
+  # Language Identification Container
+  # ---------------------------------------------------------------------------
+  # Purpose: Continuous language detection for automatic switching
+  # Internal port: 5003 -> Exposed on host: 5002
+  # Memory: 2GB minimum, 2 CPUs recommended
+  # Note: This is a preview image
+  # ---------------------------------------------------------------------------
   lid:
     image: mcr.microsoft.com/azure-cognitive-services/speechservices/language-detection:1.18.0-amd64-preview
+    container_name: lid-detection
     environment:
       - Eula=accept
       - Billing=${LID_BILLING}
       - ApiKey=${LID_KEY}
     ports:
       - "5002:5003"
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "2"
+        reservations:
+          memory: 1G
+          cpus: "1"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5003/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+# =============================================================================
+# Network Configuration (optional, uses default bridge network)
+# =============================================================================
+# Uncomment to create a custom network for the containers
+#
+# networks:
+#   speech-network:
+#     driver: bridge
+#
+# Then add to each service:
+#   networks:
+#     - speech-network

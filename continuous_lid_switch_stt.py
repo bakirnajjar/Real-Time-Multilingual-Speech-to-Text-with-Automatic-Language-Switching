@@ -2,17 +2,63 @@
 """
 Continuous Language Identification (LID) with Speech-to-Text (STT) Switching.
 
-This script captures audio from the microphone, performs real-time language
-identification between English and Arabic, and routes the audio to the
-appropriate STT container based on the detected language.
+This module provides real-time multilingual speech-to-text transcription with
+automatic language switching between English and Arabic. It uses Azure Cognitive
+Services Speech containers for on-premises processing with low latency.
 
-Architecture:
-    Microphone → LID Container (immediate) → Language Detection Events
-                      ↓
-              Delayed Buffer → STT Container (EN or AR based on LID)
+Architecture Overview:
+    ┌─────────────────┐
+    │   Microphone    │
+    └────────┬────────┘
+             │ Audio Stream (16kHz, 16-bit, mono)
+             │
+             ├───────────────────────────────────┐
+             │                                   │
+             ▼                                   ▼
+    ┌─────────────────┐               ┌─────────────────┐
+    │  LID Container  │               │  Delay Buffer   │
+    │   (Immediate)   │               │   (700ms)       │
+    └────────┬────────┘               └────────┬────────┘
+             │                                   │
+             │ Language Events                   │
+             │ (en-US / ar-AE)                  │
+             │                                   │
+             ▼                                   ▼
+    ┌─────────────────────────────────────────────────────┐
+    │              Language Switch Manager                 │
+    │  ┌─────────────┐    Switch    ┌─────────────┐      │
+    │  │ EN-US STT   │◄────────────►│ AR-AE STT   │      │
+    │  │ Container   │              │ Container   │      │
+    │  └─────────────┘              └─────────────┘      │
+    └─────────────────────────────────────────────────────┘
+                            │
+                            ▼
+                  ┌─────────────────┐
+                  │  Transcription  │
+                  │     Output      │
+                  └─────────────────┘
 
-The delay buffer allows LID to label audio before it's sent to STT,
-enabling seamless language switching without losing words.
+Key Features:
+    - Continuous language identification during speech
+    - Automatic STT container switching based on detected language
+    - Configurable delay buffer to allow LID to label audio before STT
+    - Overlap injection to prevent word loss at language boundaries
+    - Real-time partial and final transcription output
+
+Usage:
+    python continuous_lid_switch_stt.py [options]
+    
+    See --help for available configuration options.
+
+Requirements:
+    - Python 3.10+
+    - Azure Cognitive Services Speech SDK
+    - sounddevice for audio capture
+    - Running Docker containers for LID and STT services
+
+Author: Bakir Najjar
+License: MIT
+Repository: https://github.com/yourusername/multilingual-stt
 """
 
 from __future__ import annotations
@@ -38,34 +84,54 @@ if TYPE_CHECKING:
 # Constants
 # =============================================================================
 
-HNS_PER_SEC: int = 10_000_000  # 100-nanosecond units per second
-HNS_PER_MS: int = HNS_PER_SEC // 1000
+# Azure Speech SDK uses 100-nanosecond (HNS) units for timing
+# This is a common unit in Windows and .NET for high-precision timing
+HNS_PER_SEC: int = 10_000_000  # 100-nanosecond units per second (10^7)
+HNS_PER_MS: int = HNS_PER_SEC // 1000  # 100-nanosecond units per millisecond
 
-# Supported languages
-LANG_ENGLISH = "en-US"
-LANG_ARABIC = "ar-AE"
-DEFAULT_LANGUAGE = LANG_ENGLISH  # Start with Arabic by default
+# -----------------------------------------------------------------------------
+# Language Configuration
+# -----------------------------------------------------------------------------
+# BCP-47 language tags for supported languages
+# Add more languages here to extend support (also update _is_valid_switch)
+LANG_ENGLISH = "en-US"  # English - United States
+LANG_ARABIC = "ar-AE"   # Arabic - United Arab Emirates
+DEFAULT_LANGUAGE = LANG_ENGLISH  # Initial language before first LID detection
 
-# Default configuration
-DEFAULT_SAMPLE_RATE = 16000
-DEFAULT_FRAME_MS = 10
-DEFAULT_DELAY_MS = 700
-DEFAULT_OVERLAP_MS = 300
-DEFAULT_MIN_LID_MS = 300
-DEFAULT_SWITCH_CONFIRMATIONS = 2
+# -----------------------------------------------------------------------------
+# Timing Configuration (all values in milliseconds unless noted)
+# -----------------------------------------------------------------------------
+DEFAULT_SAMPLE_RATE = 16000  # Audio sample rate in Hz (16kHz is standard for speech)
+DEFAULT_FRAME_MS = 10        # Microphone frame size (10ms = 160 samples at 16kHz)
+DEFAULT_DELAY_MS = 700       # Delay before sending audio to STT (gives LID time to detect)
+DEFAULT_OVERLAP_MS = 300     # Audio overlap injected when switching languages
+DEFAULT_MIN_LID_MS = 300     # Minimum LID segment duration to be considered valid
+DEFAULT_SWITCH_CONFIRMATIONS = 2  # Consecutive LID detections required before switching
 
-# Container ports
-DEFAULT_LID_PORT = 5002
-DEFAULT_STT_EN_PORT = 5001
-DEFAULT_STT_AR_PORT = 5000
+# -----------------------------------------------------------------------------
+# Container Port Configuration
+# -----------------------------------------------------------------------------
+# Default ports for Azure Cognitive Services containers (see docker-compose.yml)
+DEFAULT_LID_PORT = 5002     # Language Identification container
+DEFAULT_STT_EN_PORT = 5001  # English Speech-to-Text container
+DEFAULT_STT_AR_PORT = 5000  # Arabic Speech-to-Text container
 
 
 # =============================================================================
 # Type Aliases
 # =============================================================================
 
-AudioFrame = tuple[int, int, bytes]  # (start_hns, end_hns, pcm_data)
-LidEvent = tuple[str, int, int]  # (language, start_hns, end_hns)
+# AudioFrame: Timestamped audio data
+#   - start_hns: Start timestamp in 100-nanosecond units
+#   - end_hns: End timestamp in 100-nanosecond units  
+#   - pcm_data: Raw PCM audio bytes (16-bit signed, little-endian)
+AudioFrame = tuple[int, int, bytes]
+
+# LidEvent: Language identification result
+#   - language: Detected language code (e.g., "en-US", "ar-AE")
+#   - start_hns: Start timestamp of the detected segment
+#   - end_hns: End timestamp of the detected segment
+LidEvent = tuple[str, int, int]
 
 
 # =============================================================================
@@ -74,7 +140,22 @@ LidEvent = tuple[str, int, int]  # (language, start_hns, end_hns)
 
 @dataclass(frozen=True)
 class AudioFormat:
-    """Audio format specification for speech recognition."""
+    """
+    Audio format specification for speech recognition.
+    
+    This class defines the audio parameters required by Azure Speech SDK
+    and ensures consistency across microphone capture and STT processing.
+    
+    Attributes:
+        sample_rate: Samples per second (Hz). Default 16000 for speech.
+        channels: Number of audio channels. Must be 1 (mono) for Speech SDK.
+        bits_per_sample: Bits per sample. Must be 16 for Speech SDK.
+        frame_ms: Frame duration in milliseconds for microphone capture.
+    
+    Note:
+        Azure Speech SDK requires 16kHz, 16-bit, mono PCM audio.
+        Changing these values may cause recognition failures.
+    """
     
     sample_rate: int = DEFAULT_SAMPLE_RATE
     channels: int = 1
@@ -118,8 +199,31 @@ class MicrophoneStreamer:
     """
     Captures audio from the microphone and distributes it to LID and STT streams.
     
-    Audio is sent immediately to LID for real-time language detection,
-    and queued with timestamps for delayed delivery to STT.
+    This class implements dual-path audio streaming:
+    1. **Immediate path**: Audio is sent directly to the LID container for
+       real-time language detection with minimal latency.
+    2. **Delayed path**: Audio is queued with timestamps for later delivery
+       to the appropriate STT container based on LID results.
+    
+    The delayed path allows the system to "look ahead" and know which language
+    is being spoken before the audio reaches STT, enabling seamless switching.
+    
+    Thread Safety:
+        This class is thread-safe. The audio callback runs in a separate thread
+        managed by sounddevice, and all shared state is protected by locks.
+    
+    Attributes:
+        fmt: Audio format configuration.
+        device: Optional sounddevice input device index.
+        frames_queue: Queue of timestamped audio frames for STT.
+    
+    Example:
+        >>> fmt = AudioFormat()
+        >>> mic = MicrophoneStreamer(fmt)
+        >>> mic.attach_lid_stream(lid_push_stream)
+        >>> mic.start()
+        >>> # ... audio capture is now running
+        >>> mic.stop()
     """
 
     def __init__(self, fmt: AudioFormat, device: int | None = None):
@@ -239,18 +343,42 @@ class MicrophoneStreamer:
 
 @dataclass
 class SwitchState:
-    """Encapsulates language switch state for thread-safe access."""
+    """
+    Encapsulates language switch state for thread-safe access.
     
+    This class tracks the current language, pending language switches,
+    and confirmed switch triggers. It's used by SwitchingSttManager to
+    coordinate between the LID processing thread and the STT delivery thread.
+    
+    State Machine:
+        1. current_lang tracks the active STT language
+        2. When a different language is detected, it accumulates in pending_*
+        3. After switch_confirmations consecutive detections, switch_ready is set
+        4. The STT thread executes the switch and clears the trigger
+    
+    Attributes:
+        current_lang: Currently active language for STT.
+        current_end_hns: Latest audio timestamp processed in current language.
+        pending_lang: Language being considered for switch.
+        pending_start_hns: Start timestamp of first pending detection.
+        pending_end_hns: End timestamp of latest pending detection.
+        pending_count: Number of consecutive pending detections.
+        switch_ready: True when switch should be executed.
+        switch_to_lang: Target language for the switch.
+        switch_at_hns: Timestamp at which to execute the switch.
+    """
+    
+    # Current active language state
     current_lang: str | None = None
     current_end_hns: int = 0
     
-    # Pending switch accumulation
+    # Pending switch accumulation (waiting for confirmation)
     pending_lang: str | None = None
     pending_start_hns: int = 0
     pending_end_hns: int = 0
     pending_count: int = 0
     
-    # Switch trigger
+    # Confirmed switch trigger (ready to execute)
     switch_ready: bool = False
     switch_to_lang: str | None = None
     switch_at_hns: int = 0
@@ -273,8 +401,42 @@ class SwitchingSttManager:
     """
     Manages STT recognizers with automatic language switching based on LID events.
     
-    The manager maintains a single active STT recognizer at a time and switches
-    between English and Arabic containers based on confirmed LID detections.
+    This is the core orchestration component that coordinates:
+    1. Processing LID events to detect language changes
+    2. Managing the active STT recognizer instance
+    3. Executing seamless language switches with audio overlap
+    
+    Architecture:
+        The manager runs two background threads:
+        - LID Loop: Processes language detection events and updates switch state
+        - STT Loop: Pushes audio frames and executes language switches
+    
+    Switch Logic:
+        To prevent false switches from momentary language detection fluctuations,
+        the manager requires multiple consecutive LID detections (configurable)
+        before executing a switch. When switching:
+        1. Audio is pushed up to the switch point to the current recognizer
+        2. The current recognizer is stopped
+        3. Overlap audio is injected into the new recognizer
+        4. The new recognizer is started
+    
+    Thread Safety:
+        State is protected by locks. The LID loop updates switch state,
+        and the STT loop reads it and executes switches.
+    
+    Attributes:
+        See __init__ for configuration parameters.
+    
+    Example:
+        >>> manager = SwitchingSttManager(
+        ...     stt_en_host="http://localhost:5001",
+        ...     stt_ar_host="http://localhost:5000",
+        ...     mic=microphone_streamer,
+        ...     lid_events_queue=lid_queue,
+        ... )
+        >>> manager.start()
+        >>> # ... recognition is now running
+        >>> manager.stop()
     """
 
     def __init__(
@@ -665,12 +827,12 @@ def create_lid_recognizer(
     candidates: list[str],
 ) -> tuple[speechsdk.SourceLanguageRecognizer, speechsdk.audio.PushAudioInputStream]:
     """Create and configure a Language Identification recognizer."""
-    # Ensure HTTP format for LID
+    # Ensure WebSocket format for LID
     host = host.rstrip("/")
-    if host.startswith("ws://"):
-        host = "http://" + host[5:]
-    if host.startswith("wss://"):
-        host = "https://" + host[6:]
+    if host.startswith("http://"):
+        host = "ws://" + host[7:]
+    if host.startswith("https://"):
+        host = "wss://" + host[8:]
 
     # Create audio input stream
     stream_format = audio_format.create_stream_format()
